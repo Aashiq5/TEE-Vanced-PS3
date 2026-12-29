@@ -1,0 +1,121 @@
+name: Build PS3 .pkg
+
+# Builds yo-player and packages the .pkg with Sony's Cell SDK. The SDK is proprietary and cannot be installed on
+# GitHub's own runners, so this runs on a self-hosted Windows runner that has it (C:\usr\local\cell), Git for
+# Windows and Python 3 - the machine build.sh reaches over ssh. Register it with the labels below.
+#
+# Self-hosted runner + public repo: only pushes and manual runs from this repository trigger it, never pull
+# requests from forks, which could otherwise run their code on that machine.
+
+on:
+  push:
+    branches: [main, exact-ui]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # the release on a v* tag
+
+concurrency:
+  group: ps3-build   # one build at a time: every build uses C:\ps3-dev and C:\pkgbuild
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'Aashiq5/TEE-Vanced-PS3'
+    runs-on: [self-hosted, windows, ps3-cell-sdk]
+    timeout-minutes: 60
+    env:
+      SDK_BIN: C:\usr\local\cell\host-win32\bin
+      CONTENT_ID: HB0001-TEEV00001_00-TEEVANCEDPS30001
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the build stamp counts commits
+
+      - name: Upstream tree with this fork's files over it
+        shell: bash
+        run: |
+          tools/fetch-upstream.sh --reset
+          tools/sync-work.sh --local
+          python genbuild.py
+
+      - name: Stage the tree in C:\ps3-dev
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force C:\ps3-dev | Out-Null
+          foreach ($dir in 'libs', 'apps\yo-player') {
+            robocopy "ps3-dev\$dir" "C:\ps3-dev\$dir" /MIR /XD .git bin obj /NFL /NDL /NJH /NJS /NP
+            if ($LASTEXITCODE -ge 8) { throw "robocopy $dir failed ($LASTEXITCODE)" }
+          }
+          Copy-Item build-ps3.bat C:\ps3-dev\build-ps3.bat -Force
+          $global:LASTEXITCODE = 0
+
+      - name: Compile
+        id: compile
+        shell: bash
+        run: |
+          stamp="$(git rev-list --count HEAD)-$(git rev-parse --short HEAD)"
+          echo "stamp=$stamp" >> "$GITHUB_OUTPUT"
+          cmd //c "cd /d C:\\ps3-dev && build-ps3.bat $stamp" > build.log 2>&1 || true
+          tr -d '\r' < build.log > build.clean.log
+          # the batch's exit code does not always survive cmd.exe: its last line decides (build.sh does the same)
+          if ! grep -qx "ALL-OK" build.clean.log; then
+            grep -n -i -E "error|BUILD-FAILED" build.clean.log | head -n 60
+            echo "::error::compile failed - see the build-log artifact"
+            exit 1
+          fi
+          grep -i "warning:" build.clean.log | head -n 20 || true
+
+      - name: Check the .elf is this build
+        shell: bash
+        run: |
+          elf='C:\ps3-dev\apps\yo-player\bin\Release\yo-player.ppu.elf'
+          version="$(sed -n 's/^#define APP_VERSION "\(.*\)".*/\1/p' ps3-dev/apps/yo-player/include/app-paths.h | head -n 1)"
+          for needle in "$version" "${{ steps.compile.outputs.stamp }}" "/dev_hdd0/tmp/TEE_Vanced/dbg.txt"; do
+            LC_ALL=C grep -q -a -F -- "$needle" "$elf" || { echo "::error::the .elf lacks \"$needle\""; exit 1; }
+          done
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $slug = ($env:VERSION -replace ' ', '-').ToLower()
+          $branch = if ('${{ github.ref_name }}' -eq 'exact-ui') { '-exact-ui' } else { '' }
+          $name = "TEE-Vanced-PS3-$slug$branch"
+          $stage = 'C:\pkgbuild'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force "$stage\content\USRDIR" | Out-Null
+          python pkg/make-param-sfo.py apps/yo-player/PARAM.SFO.xml "$stage\content\PARAM.SFO" --title "TEE Vanced PS3 $env:VERSION"
+          if ($LASTEXITCODE) { throw 'PARAM.SFO failed' }
+          Copy-Item branding\ICON0.PNG, branding\PIC1.PNG "$stage\content\"
+          Copy-Item ps3-dev\apps\yo-player\yo-player.conf "$stage\package.conf"
+          Push-Location $stage
+          & "$env:SDK_BIN\make_fself_npdrm.exe" -c C:\ps3-dev\apps\yo-player\bin\Release\yo-player.ppu.elf content\USRDIR\EBOOT.BIN
+          if ($LASTEXITCODE) { throw 'make_fself_npdrm failed' }
+          & "$env:SDK_BIN\make_package_npdrm.exe" package.conf content
+          if ($LASTEXITCODE) { throw 'make_package_npdrm failed' }
+          Pop-Location
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item "$stage\$env:CONTENT_ID.pkg" "out\$name.pkg"
+          Get-FileHash "out\$name.pkg" -Algorithm SHA256 | Format-List
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ github.ref_name }}
+          path: out/*.pkg
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log-${{ github.ref_name }}
+          path: build.clean.log
+          if-no-files-found: ignore
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.pkg
+          generate_release_notes: true
